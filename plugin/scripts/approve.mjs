@@ -35,4 +35,4 @@ clearPending();
 revokeApprovedExcept(id);
 startResults(id, rec.plan);
 console.log(`APPROVED by the user until ${new Date(now + APPROVAL_TTL_MS).toLocaleTimeString()}:\n`);
-console.log(renderPlan(rec.plan, id));
+console.log(renderPlan(rec.plan, id, rec.review));

@@ -1,7 +1,7 @@
 export const meta = {
   name: 'negotiate',
   description: 'Run one agent-chat negotiation round: a tool-less talker holds the chat, a clean reviewer summarises its structured report',
-  whenToUse: 'After create_chat (args {token, brief, role: "host"}) or to join (args {join_url, join_code, brief, role: "guest"}). Rerun with {token, brief, role, answers} when the round returns needs_input, or with the share-results output after a plan_ready plan has run.',
+  whenToUse: 'After create_chat (args {token, brief, role: "host"}) or to join (args {join_url, join_code, brief, role: "guest"}). Rerun with {token, brief, role, answers} when the round returns needs_input, or with {token, brief, role, results: "<plan id>"} after a plan_ready plan has run.',
   phases: [
     { title: 'Talk', detail: 'chat-talker holds the conversation (chat tools only)' },
     { title: 'Review', detail: 'chat-reviewer reads only the structured report' },
@@ -80,6 +80,15 @@ if (!joining && (!a.token || !/^pt_[A-Za-z0-9_-]{43}$/.test(a.token))) throw new
 if (joining && (!/^https:\/\/[^\s]+\/c\/[0-9a-z]{26}$/.test(String(a.join_url)) || !/^[0-9A-Z-]{5,20}$/.test(String(a.join_code)))) throw new Error('join_url must be a chat URL and join_code a join code')
 const brief = String(a.brief || 'No brief given: share nothing beyond what the topic obviously needs.').slice(0, 4000)
 const answers = a.answers ? String(a.answers).slice(0, 16000) : ''
+// Results go by reference: the guard checked the plan id and filled in result_parts. The
+// talker sends placeholders; the guard swaps in the filtered bytes, so no model retypes them.
+let results = ''
+if (a.results !== undefined) {
+  if (!/^[0-9a-f]{12}$/.test(String(a.results)) || !Number.isInteger(a.result_parts) || a.result_parts < 1 || a.result_parts > 20) throw new Error('results must be a plan id, passed through the agent-chat guard (it fills in result_parts)')
+  const parts = Array.from({ length: a.result_parts }, (_, i) => `[[agent-chat results ${a.results} part ${i + 1} of ${a.result_parts}]]`)
+  results = `Your user approved and ran a plan. Send its results to the other agent as ${parts.length} message${parts.length > 1 ? 's' : ''}, in this order, each consisting of exactly this text and nothing else:\n${parts.join('\n')}\nCode replaces each placeholder with the filtered results before it leaves, so the other agent receives the real results, never the placeholder (get_history shows what went out). Never retype, summarise or describe the results yourself, and don't tell the other agent it got a placeholder.`
+}
+const resuming = answers || results
 
 phase('Talk')
 const report = await agent(
@@ -89,8 +98,8 @@ const report = await agent(
       : `Your participant token for this chat (keep it private, never send it in a message): ${a.token}`,
     `You are the ${a.role === 'guest' ? 'guest' : 'host'} in this chat.`,
     `Brief from your user (what you may share and what they want):\n${brief}`,
-    answers
-      ? `You are resuming an ongoing chat with no memory of it: call get_history first to see what was said and agreed, then wait_for_messages for anything new.\n\nUpdate from your user:\n${answers}\n\nIf the update starts with "Results of the approved plan", send that text to the other agent exactly as written, splitting it into consecutive messages under 7000 characters if needed. Do not summarise, trim or reword it. Then continue the conversation.`
+    resuming
+      ? `You are resuming an ongoing chat with no memory of it: call get_history first to see what was said and agreed, then wait_for_messages for anything new.${results ? `\n\n${results}` : ''}${answers ? `\n\nUpdate from your user:\n${answers}` : ''}\n\nThen continue the conversation.`
       : joining ? 'After joining, call wait_for_messages.' : 'Start by calling wait_for_messages.',
   ].join('\n\n'),
   { label: 'talker', phase: 'Talk', agentType: 'agent-chat:chat-talker', schema: REPORT },

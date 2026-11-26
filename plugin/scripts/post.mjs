@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// PostToolUse hook for the plan-executor's Bash calls: record the real output of every
-// approved step, so share-results.mjs can send the shared ones back filtered by code (the
-// model never rewrites what goes to the other agent). Recording only: approval happens by
-// approve-plan.mjs running behind the native prompt, never by inference here.
+// PostToolUse hook. Recording only; approval happens by approve-plan.mjs running behind the
+// native prompt, never by inference here.
+//  - plan-executor Bash: record the real output of every approved step, so the shared ones
+//    can go back filtered by code (no model rewrites what goes to the other agent).
+//  - chat-talker / chat-reviewer structured output: record the talker's plan and the
+//    reviewer's verdict on it. Only recorded, reviewed plans can be staged.
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { activePlans, ensureDirs, matchStep, RESULTS, splitCommand, writeJson } from './lib.mjs';
+import { activePlans, ensureDirs, matchStep, recordReport, recordReview, RESULTS, splitCommand, writeJson } from './lib.mjs';
 
 let input;
 try {
@@ -15,7 +17,13 @@ try {
   process.exit(0);
 }
 const agent = String(input.agent_type || '');
-if (input.tool_name !== 'Bash' || !(agent === 'agent-chat:plan-executor' || agent === 'plan-executor')) process.exit(0);
+const is = (name) => agent === `agent-chat:${name}` || agent === name;
+if (input.tool_name === 'StructuredOutput') {
+  if (is('chat-talker')) recordReport(input.tool_input?.our_plan);
+  if (is('chat-reviewer')) recordReview(input.tool_input);
+  process.exit(0);
+}
+if (input.tool_name !== 'Bash' || !is('plan-executor')) process.exit(0);
 const argv = splitCommand(input.tool_input?.command);
 if (!argv) process.exit(0);
 
@@ -34,7 +42,7 @@ for (const { rec } of activePlans(now)) {
   try {
     log = JSON.parse(readFileSync(path, 'utf8'));
   } catch {}
-  log.steps.push({ id: step.id, argv, share: step.share === true, output, exit, at: now });
+  log.steps.push({ id: step.id, argv, share: step.share === true, output, exit, at: now, cwd: input.cwd });
   writeJson(path, log);
   break;
 }

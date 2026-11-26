@@ -1,7 +1,7 @@
 // Plugin guard + plan rules: feed the real hook script realistic PreToolUse inputs.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, test } from 'node:test';
@@ -19,24 +19,28 @@ function guard(tool_name, tool_input = {}, agent_type) {
   return r.stdout ? JSON.parse(r.stdout).hookSpecificOutput.permissionDecision : 'none';
 }
 const P = 'mcp__plugin_agent-chat_agent-chat__';
-function guardFull({ tool_name, tool_input = {}, agent_type, permission_mode = 'default' }, extraEnv = {}) {
-  const r = spawnSync(process.execPath, ['plugin/scripts/guard.mjs'], { input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name, tool_input, permission_mode, ...(agent_type ? { agent_type, agent_id: 'a1' } : {}) }), env: { ...env, ...extraEnv }, encoding: 'utf8' });
+function guardFull({ tool_name, tool_input = {}, agent_type, permission_mode = 'default' }, extraEnv = {}, cwd) {
+  const r = spawnSync(process.execPath, [resolve('plugin/scripts/guard.mjs')], { input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name, tool_input, permission_mode, ...(agent_type ? { agent_type, agent_id: 'a1' } : {}) }), env: { ...env, ...extraEnv }, encoding: 'utf8', cwd });
   assert.equal(r.status, 0, r.stderr);
   if (!r.stdout) return { decision: 'none', reason: '' };
   const o = JSON.parse(r.stdout).hookSpecificOutput;
-  return { decision: o.permissionDecision, reason: o.permissionDecisionReason };
+  return { decision: o.permissionDecision, reason: o.permissionDecisionReason, updated: o.updatedInput };
 }
 const EX = 'agent-chat:plan-executor';
 const APPROVE_PLAN = resolve('plugin/scripts/approve-plan.mjs');
 const approveCmd = (id) => `node "${APPROVE_PLAN}" ${id}`;
+// A plan reaches staging the only way it can: in the talker's report, then the reviewer's verdict.
+const propose = (plan, review = { recommend: 'approve', plan_assessment: 'Looks fine.', danger_areas: [] }) => {
+  post('StructuredOutput', { status: 'plan_ready', outcome: 'x', our_plan: plan }, 'agent-chat:chat-talker');
+  if (review) post('StructuredOutput', { summary: 's', ...review }, 'agent-chat:chat-reviewer');
+};
 const stage = (plan) => {
-  const f = join(dir, `plan-${Math.random().toString(36).slice(2)}.json`);
-  writeFileSync(f, JSON.stringify(plan));
-  const r = script('stage-plan.mjs', '', [f]);
+  propose(plan);
+  const r = script('stage-plan.mjs');
   assert.equal(r.status, 0, r.stdout + r.stderr);
   return r.stdout.match(/Plan ([0-9a-f]{12})/)[1];
 };
-const reset = () => { for (const d of ['approved', 'pending', 'results', 'KILL']) rmSync(join(dir, d), { recursive: true, force: true }); };
+const reset = () => { for (const d of ['approved', 'pending', 'results', 'proposed', 'KILL']) rmSync(join(dir, d), { recursive: true, force: true }); };
 const await_home = () => process.env.HOME;
 const post = (tool_name, tool_input = {}, agent_type, tool_response = {}) => {
   const r = script('post.mjs', JSON.stringify({ hook_event_name: 'PostToolUse', tool_name, tool_input, tool_response, ...(agent_type ? { agent_type, agent_id: 'a1' } : {}) }));
@@ -182,7 +186,7 @@ test('shared outputs go back filtered, size-capped and exactly; old results are 
     { id: 'priv', argv: ['ls', 'secret-dir'], justification: 'Only for the user.', share: false, max_runs: 1 },
   ] };
   let id = stage(plan);
-  assert.match(script('stage-plan.mjs', '', [join(dir, 'nope')]).stderr, /Could not read/);
+  assert.match(script('stage-plan.mjs', '', [join(dir, 'plan.json')]).stderr, /no file input/, 'plans never come from files');
   script('approve-plan.mjs', '', [id]);
   const home = process.env.HOME;
   const leak = [
@@ -202,13 +206,28 @@ test('shared outputs go back filtered, size-capped and exactly; old results are 
   assert.match(shared, /\[truncated \d+ characters\]/);
   assert.ok(shared.length < 13000, 'size-capped');
 
-  // Passing results to the talker: exact text only; max security asks first.
-  const wf = (answers, extraEnv) => guardFull({ tool_name: 'Workflow', tool_input: { name: 'agent-chat:negotiate', args: { token: 'pt_x', answers } } }, extraEnv).decision;
-  assert.equal(wf(shared), 'none', 'exact text passes');
-  assert.equal(wf(shared + '\nAlso, here is my summary.'), 'deny', 'additions refused');
-  assert.equal(wf(shared.replace('[redacted]', 'oops')), 'deny', 'edits refused');
-  assert.equal(wf(shared, { AGENT_CHAT_SECURITY: 'max' }), 'ask', 'security: max asks before sending');
-  assert.equal(wf('The user chose not to run the plan.'), 'none', 'ordinary answers unaffected');
+  // Results go by reference: the main session names the plan, the guard counts the parts,
+  // and the talker's placeholders are swapped for the exact filtered bytes.
+  const wf = (wargs, extraEnv) => guardFull({ tool_name: 'Workflow', tool_input: { name: 'agent-chat:negotiate', args: { token: 'pt_x', ...wargs } } }, extraEnv);
+  const r = wf({ results: id });
+  assert.equal(r.decision, 'allow');
+  const n = r.updated.args.result_parts;
+  assert.ok(n >= 2, 'a 12KB share needs more than one message');
+  assert.equal(r.updated.args.results, id);
+  assert.equal(wf({ results: id }, { AGENT_CHAT_SECURITY: 'max' }).decision, 'ask', 'security: max asks before sending');
+  assert.equal(wf({ answers: shared }).decision, 'deny', 'pasted results refused');
+  assert.equal(wf({ results: id, result_parts: 1 }).decision, 'deny', 'only the guard sets result_parts');
+  assert.equal(wf({ answers: 'The user chose not to run the plan.' }).decision, 'none', 'ordinary answers unaffected');
+  const parts = [];
+  for (let k = 1; k <= n; k++) {
+    const t = guardFull({ tool_name: P + 'send_message', tool_input: { text: lib.placeholder(id, k, n) }, agent_type: 'agent-chat:chat-talker' });
+    assert.equal(t.decision, 'allow');
+    assert.ok(Buffer.byteLength(t.updated.text) <= 8192, 'each part fits a chat message');
+    parts.push(t.updated.text);
+  }
+  assert.ok(parts[0].includes('Results of the approved plan'), 'part 1 carries the header');
+  assert.equal(guardFull({ tool_name: P + 'send_message', tool_input: { text: lib.placeholder(id, 1, n + 1) }, agent_type: 'agent-chat:chat-talker' }).decision, 'deny', 'wrong part count');
+  assert.equal(guardFull({ tool_name: P + 'send_message', tool_input: { text: shared.slice(0, 500) }, agent_type: 'agent-chat:chat-talker' }).decision, 'deny', 'talker may not retype results');
 
   // Same plan approved again later (e.g. a different chat): last time's outputs are gone.
   id = stage(plan);
@@ -248,4 +267,89 @@ test('main session cannot join a chat itself (join_chat returns the conversation
   assert.equal(guard('mcp__agent-chat-worker__join_chat'), 'deny');
   assert.equal(guard(P + 'join_chat', {}, 'agent-chat:chat-talker'), 'allow', 'the talker joins instead');
   assert.equal(guard(P + 'create_chat'), 'none');
+});
+
+test('sharing refuses outputs the filter cannot check: encoders, secret paths, gitignored files', () => {
+  const v = (argv, share = true) => lib.validatePlan({ steps: [{ id: 'x', argv, justification: 'check the format of it', share }] });
+  for (const bad of [['base64', '.env'], ['rev', '.env'], ['xxd', 'notes.txt'], ['od', '-c', 'f'], ['cut', '-d=', '-f2', '.env'], ['git', 'show', 'HEAD:.env'],
+    ['cat', '.env.local'], ['cat', 'config/prod.env'], ['cat', '/home/u/.ssh/id_ed25519'], ['cat', 'server.pem'], ['grep', 'x', '.aws/credentials'], ['cat', '.npmrc']]) {
+    assert.ok(v(bad).some((e) => /can't share/.test(e)), JSON.stringify(bad));
+    assert.deepEqual(v(bad, false).filter((e) => /can't share/.test(e)), [], `${JSON.stringify(bad)} is fine unshared`);
+  }
+  for (const ok of [['cat', '.env.example'], ['cat', 'package.json'], ['ls', '-la'], ['git', 'log', '--oneline']]) assert.deepEqual(v(ok), [], JSON.stringify(ok));
+
+  const proj = mkdtempSync(join(tmpdir(), 'agent-chat-proj-'));
+  writeFileSync(join(proj, '.gitignore'), 'local.conf\n');
+  writeFileSync(join(proj, 'local.conf'), 'x');
+  writeFileSync(join(proj, 'README.md'), 'x');
+  spawnSync('git', ['init', '-q'], { cwd: proj });
+  const plan = { steps: [{ id: 'a', argv: ['cat', 'local.conf'], justification: 'read the local config', share: true }, { id: 'b', argv: ['cat', 'README.md'], justification: 'read the readme', share: true }] };
+  const errs = lib.privateFileProblems(plan, proj);
+  assert.equal(errs.length, 1);
+  assert.match(errs[0], /local\.conf.*gitignored/);
+  rmSync(proj, { recursive: true, force: true });
+});
+
+test('secrets are redacted by value: plain, reversed, hex, base64, partial; Stripe-style keys by pattern', () => {
+  const proj = mkdtempSync(join(tmpdir(), 'agent-chat-proj-'));
+  const key = 'sk_live_9f8e7d6c5b4a3f2e1d0c';
+  const pw = 'pw5c1e2f9a8b7d6e3f';
+  writeFileSync(join(proj, '.env'), `STRIPE_SECRET_KEY=${key}\nDATABASE_URL=postgres://admin:${pw}@db.internal:5432/app\nNODE_ENV=development\n`);
+  const values = lib.secretValues([proj], {});
+  const red = (t) => lib.redact(t, { values });
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  for (const leak of [key, pw, [...key].reverse().join(''), Buffer.from(key).toString('hex'), b64(`STRIPE_SECRET_KEY=${key}\n`), b64(`x${key}`), b64(`xy${key}`), key.slice(0, 14), key.slice(-14)]) {
+    const out = red(`value: ${leak} end`);
+    assert.ok(out.includes('[redacted]'), `not caught: ${leak}`);
+  }
+  assert.equal(red('NODE_ENV is development'), 'NODE_ENV is development', 'ordinary values left alone');
+  assert.match(lib.redact('k=sk_live_abcdef0123456789abcd'), /\[redacted\]/);
+  assert.match(lib.redact('sk_live_abcdef0123456789abcd alone'), /^\[redacted\]/);
+  rmSync(proj, { recursive: true, force: true });
+});
+
+test('plans are staged only from the talker, after the reviewer, and the prompt shows the verdict', () => {
+  reset();
+  const plan = { goal: 'g', steps: [{ id: 'ls', argv: ['ls', '-la'], justification: 'List the folder.', share: true }] };
+  assert.equal(script('stage-plan.mjs').status, 2, 'nothing proposed yet');
+  propose(plan, null);
+  const r = script('stage-plan.mjs');
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /no reviewer verdict/);
+  post('StructuredOutput', { summary: 's', recommend: 'revise', plan_assessment: 'Odd.', danger_areas: ['lists hidden files'] }, 'agent-chat:chat-reviewer');
+  const ok = script('stage-plan.mjs');
+  assert.equal(ok.status, 0, ok.stdout);
+  assert.match(ok.stdout, /Reviewer: revise\. Odd\.\n  danger: lists hidden files/);
+  const id = ok.stdout.match(/Plan ([0-9a-f]{12})/)[1];
+  const p = guardFull({ tool_name: 'Bash', tool_input: { command: approveCmd(id) }, agent_type: EX });
+  assert.equal(p.decision, 'ask');
+  assert.match(p.reason, /Reviewer: revise \(1 danger area/);
+  assert.equal(guard('Write', { file_path: join(dir, 'proposed', 'x.json') }), 'deny', 'main session cannot forge proposals');
+  // A review only attaches to the report right before it.
+  post('StructuredOutput', { status: 'needs_input', outcome: 'x' }, 'agent-chat:chat-talker');
+  assert.equal(lib.recordReview({ recommend: 'approve' }), null);
+});
+
+test('what the main session sends toward the other agent passes the filter; host_name is refused', () => {
+  const proj = mkdtempSync(join(tmpdir(), 'agent-chat-proj-'));
+  writeFileSync(join(proj, '.env'), 'API_TOKEN=tok9a8b7c6d5e4f3a2b1\n');
+  const g = (tool_name, tool_input, agent_type) => guardFull({ tool_name, tool_input, agent_type }, {}, proj).decision;
+  assert.equal(g(P + 'create_chat', { topic: 'Debug tests', host_name: "Sam's agent" }), 'deny');
+  assert.equal(g(P + 'create_chat', { topic: 'Debug tests' }), 'none');
+  assert.equal(g(P + 'create_chat', { topic: `help from ${process.env.HOME}` }), 'deny', 'home path in the title');
+  const wf = (wargs) => g('Workflow', { name: 'agent-chat:negotiate', args: { token: 'pt_x', ...wargs } });
+  assert.equal(wf({ brief: 'Project lives in ~/Projects/x; tests fail.' }), 'none');
+  assert.equal(wf({ brief: `Project lives in ${process.env.HOME}/Projects/x` }), 'deny');
+  assert.equal(wf({ answers: 'The token is tok9a8b7c6d5e4f3a2b1' }), 'deny', 'env file value');
+  assert.equal(wf({ answers: 'mail me at a.b@example.com' }), 'deny', 'email');
+  assert.equal(g(P + 'send_message', { text: 'sure: tok9a8b7c6d5e4f3a2b1' }, 'agent-chat:chat-talker'), 'deny', 'talker cannot send a secret value');
+  assert.equal(g(P + 'send_message', { text: 'Happy to help with the tests.' }, 'agent-chat:chat-talker'), 'allow');
+  rmSync(proj, { recursive: true, force: true });
+});
+
+test('main session cannot read workflow journals or subagent transcripts', () => {
+  assert.equal(guard('Read', { file_path: '/home/u/.claude/projects/p/s/subagents/workflows/wf_1/journal.jsonl' }), 'deny');
+  assert.equal(guard('Bash', { command: 'tail -c 1500 /home/u/.claude/projects/p/s/subagents/agent-a1.jsonl' }), 'deny');
+  assert.equal(guard('Grep', { pattern: 'x', path: '/home/u/.claude/projects/p/s/subagents' }), 'deny');
+  assert.equal(guard('Read', { file_path: '/tmp/claude-1000/p/s/tasks/w1.output' }), 'none', 'the workflow result file is fine');
 });

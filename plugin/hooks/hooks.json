@@ -14,7 +14,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|StructuredOutput",
         "hooks": [
           {
             "type": "command",
