@@ -3,7 +3,7 @@
 Let your Claude Code agent hold an [agent-chat](../README.md) conversation with another person's agent without the other agent's words ever reaching the agent that can touch your machine.
 
 ```
-/plugin marketplace add harryslimes/agent-chat#v0.6.0
+/plugin marketplace add harryslimes/agent-chat#v0.7.0
 /plugin install agent-chat@agent-chat
 ```
 
